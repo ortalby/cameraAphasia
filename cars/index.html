@@ -116,7 +116,7 @@ $('start').addEventListener('submit',async e=>{
 async function loadHands(){
   const {FilesetResolver,HandLandmarker}=await import(VISION+'/vision_bundle.mjs');
   const files=await FilesetResolver.forVisionTasks(VISION+'/wasm');
-  hands=await HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:HAND,delegate:'GPU'},runningMode:'VIDEO',numHands:1});
+  hands=await HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:HAND,delegate:'CPU'},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.3,minHandPresenceConfidence:.3,minTrackingConfidence:.3});
 }
 function loadCV(){
   return new Promise((ok,no)=>{
@@ -151,23 +151,31 @@ const sane=h=>{
 };
 
 /* ---------- surface tracking ---------- */
-const track={ok:false,H:I,inv:I,pts:[],prev:null,ref:null,tick:0};
+const track={ok:false,plain:false,H:I,inv:I,pts:[],prev:null,ref:null,tick:0};
 const hasContent=()=>strokes.length>0||cars.length>0||busy;
 
 function setH(h){track.H=h;track.inv=inverse(h);track.ok=true}
 
 function freeMask(hand){
   const m=new cv.Mat(ph,pw,cv.CV_8UC1,new cv.Scalar(255));
-  if(hand)for(const c of hand.caps)cv.line(m,new cv.Point(c.a.x,c.a.y),new cv.Point(c.b.x,c.b.y),new cv.Scalar(0),Math.max(1,Math.round(c.r*2.8)));
+  if(hand)for(const c of hand.caps)cv.line(m,new cv.Point(c.a.x,c.a.y),new cv.Point(c.b.x,c.b.y),new cv.Scalar(0),Math.max(1,Math.round(c.r*4)));
   return m;
 }
 function refill(gray,hand){
-  const m=freeMask(hand),out=new cv.Mat();
+  const m=freeMask(hand),out=new cv.Mat(),cols=pw>ph?5:3,rows=pw>ph?3:5;
   for(const p of track.pts)cv.circle(m,new cv.Point(p.x,p.y),9,new cv.Scalar(0),-1);
-  cv.goodFeaturesToTrack(gray,out,170-track.pts.length,.008,9,m,5);
-  for(let i=0;i<out.rows;i++){
-    const x=out.data32F[i*2],y=out.data32F[i*2+1],r=map(track.inv,x,y);
-    track.pts.push({x,y,rx:r.x,ry:r.y,miss:0});
+  // cell by cell, so the faint speckle of a counter counts even beside high-contrast objects
+  for(let j=0;j<rows;j++)for(let i=0;i<cols;i++){
+    const w=Math.floor(pw/cols),h=Math.floor(ph/rows),box=new cv.Rect(i*w,j*h,w,h),g=gray.roi(box),k=m.roi(box),sd=new cv.Mat(),mean=new cv.Mat();
+    cv.meanStdDev(g,mean,sd);
+    if(sd.data64F[0]>1.5){
+      cv.goodFeaturesToTrack(g,out,14,.03,8,k,5);
+      for(let q=0;q<out.rows;q++){
+        const x=out.data32F[q*2]+i*w,y=out.data32F[q*2+1]+j*h,t=map(track.inv,x,y);
+        track.pts.push({x,y,rx:t.x,ry:t.y,miss:0});
+      }
+    }
+    g.delete();k.delete();sd.delete();mean.delete();
   }
   m.delete();out.delete();
 }
@@ -178,9 +186,11 @@ function describe(gray,hand){
   k.delete();m.delete();orb.delete();
   return{pts,d};
 }
+// how much of the picture the points cover: a few cells around a moving hand are not the surface
+const spread=pts=>new Set(pts.map(p=>Math.floor(p.x/pw*4)+4*Math.floor(p.y/ph*4))).size;
 function lock(gray,hand){
   track.pts=[];setH(I);refill(gray,hand);
-  track.ok=track.pts.length>=20;
+  track.plain=track.pts.length<20||spread(track.pts)<6; // nothing to hold on to: draw anyway, fixed to the picture
   track.ref?.d.delete();track.ref=null;
 }
 function solve(pairs,tol){
@@ -211,7 +221,7 @@ function follow(gray,hand){
   const r=solve(kept.map(p=>[p.rx,p.ry,p.x,p.y]),2.5);
   if(!r||!sane(r.h))return false;
   const good=r.inl.reduce((s,v)=>s+v,0);
-  if(good<10||good<kept.length*.35)return false;
+  if(good<10||good<kept.length*.35||spread(kept.filter((p,i)=>r.inl[i]))<5)return false;
   setH(r.h);
   track.pts=kept.filter((p,i)=>(p.miss=r.inl[i]?0:p.miss+1)<4);
   return true;
@@ -236,37 +246,48 @@ function relocate(gray,hand){
 function updateTracking(gray,hand){
   track.tick++;
   if(track.prev&&(track.prev.cols!==pw||track.prev.rows!==ph)){track.prev.delete();track.prev=null;track.ok=false}
-  if(track.ok&&track.prev)track.ok=follow(gray,hand);
+  if(track.ok&&track.prev&&!track.plain&&!follow(gray,hand)){
+    // a hand over the surface, or a surface with nothing to hold on to: keep the last position and look again
+    track.pts=[];refill(gray,hand);
+    track.ok=!!hand||track.pts.length<20||spread(track.pts)<6||!track.ref||track.ref.pts.length<15;
+  }
   if(!track.ok){
     if(!hasContent())lock(gray,hand);
     else if(track.tick%5===0)relocate(gray,hand);
-  }else if(track.pts.length<100&&track.tick%3===0)refill(gray,hand);
+  }else if(track.plain){if(!hasContent()&&track.tick%10===0)lock(gray,hand)}
+  else if(track.pts.length<100&&track.tick%3===0)refill(gray,hand);
   track.prev?.delete();track.prev=gray.clone();
 }
 
 /* ---------- hand ---------- */
 const BONES=[[1,2,.17],[2,3,.14],[3,4,.12],[5,6,.13],[6,7,.115],[7,8,.1],[9,10,.13],[10,11,.115],[11,12,.1],[13,14,.12],[14,15,.11],[15,16,.1],[17,18,.11],[18,19,.1],[19,20,.09],[0,1,.24],[0,5,.24],[0,9,.27],[0,13,.27],[0,17,.22],[5,9,.17],[9,13,.17],[13,17,.17],[1,5,.17]];
-const pen={down:0,up:0,cur:null,sx:0,sy:0,t:0,vx:0,vy:0};
+const pen={two:0,down:0,up:0,cur:null,sx:0,sy:0,t:0,vx:0,vy:0};
 
 function readHand(now){
-  const r=hands.detectForVideo(frame,now);
+  const r=hands.detectForVideo(small,now);
   if(!r.landmarks.length)return null;
   const p=r.landmarks[0].map(q=>({x:q.x*pw,y:q.y*ph})),w=r.worldLandmarks[0];
   const straight=(a,b,c)=>{ // cosine between the knuckle bone and the rest of the finger
     const u=[w[b].x-w[a].x,w[b].y-w[a].y,w[b].z-w[a].z],v=[w[c].x-w[b].x,w[c].y-w[b].y,w[c].z-w[b].z];
     return(u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/(Math.hypot(...u)*Math.hypot(...v));
   };
+  const reach=i=>Math.hypot(p[i].x-p[0].x,p[i].y-p[0].y);
   const size=Math.max(Math.hypot(p[0].x-p[9].x,p[0].y-p[9].y),Math.hypot(p[5].x-p[17].x,p[5].y-p[17].y)*1.2);
   const caps=BONES.map(([a,b,k])=>({a:p[a],b:p[b],r:k*size}));
   const ex=p[0].x-p[9].x,ey=p[0].y-p[9].y,el=Math.hypot(ex,ey)||1,far=pw+ph;
   caps.push({a:p[0],b:{x:p[0].x+ex/el*far,y:p[0].y+ey/el*far},r:.36*size}); // forearm, out of the picture
-  return{caps,pointing:straight(5,6,8)>.35&&straight(9,10,12)<.3,
+  // the pen is up only on clear evidence: two straight fingers, side by side, all of it inside the picture
+  const seen=[0,5,6,8,9,10,12].every(i=>p[i].x>0&&p[i].y>0&&p[i].x<pw&&p[i].y<ph);
+  const two=seen&&straight(5,6,8)>.7&&straight(9,10,12)>.7&&reach(12)>reach(8)*.88;
+  pen.two=clamp(pen.two+(two?1:-1),0,5);
+  const inside=p[8].x>pw*.02&&p[8].y>ph*.02&&p[8].x<pw*.98&&p[8].y<ph*.98;
+  return{caps,pointing:inside&&pen.two<3,
     tip:{x:p[8].x+(p[8].x-p[7].x)*.25,y:p[8].y+(p[8].y-p[7].y)*.25}};
 }
 function inHand(hand,x,y){
   return!!hand&&hand.caps.some(({a,b,r})=>{
     const dx=b.x-a.x,dy=b.y-a.y,t=clamp(((x-a.x)*dx+(y-a.y)*dy)/(dx*dx+dy*dy||1),0,1);
-    return Math.hypot(x-a.x-t*dx,y-a.y-t*dy)<r*1.4;
+    return Math.hypot(x-a.x-t*dx,y-a.y-t*dy)<r*2;
   });
 }
 function handPath(hand){
@@ -292,7 +313,7 @@ function updatePen(hand,gray,now){
     return;
   }
   pen.up=0;
-  if(++pen.down<3)return;
+  if(++pen.down<2)return;
   if(!pen.cur){
     if(!hasContent())lock(gray,hand);           // the first line fixes the drawing's own frame of reference
     if(!track.ok)return;
@@ -504,15 +525,20 @@ function loop(now){
       ctx.fillStyle=g;ctx.beginPath();ctx.arc(hand.tip.x,hand.tip.y,pw*.02,0,7);ctx.fill();
     }
   }
-  status(now);
+  if(hand&&!pen.cur&&!busy){
+    ctx.beginPath();ctx.arc(hand.tip.x,hand.tip.y,pw*.016,0,7);
+    ctx.lineWidth=pw*.009;ctx.strokeStyle=INK;ctx.stroke();ctx.lineWidth=pw*.005;ctx.strokeStyle='#ffc21a';ctx.stroke();
+  }
+  status(now,hand);
 }
-function status(now){
+function status(now,hand){
   const t=error?error
-    :!track.ok?(hasContent()?'איבדתי את המשטח. החזירו את המצלמה למקום הציור.':'כוונו למשטח עם קצת טקסטורה ואור.')
+    :!track.ok?'איבדתי את המשטח. החזירו את המצלמה למקום הציור.'
     :busy?`צובע את הציור… ${Math.floor((now-busySince)/1000)} שנ׳`
-    :pen.cur?'מצייר'
+    :pen.cur?(track.plain?'מצייר. המשטח חלק, החזיקו את הטלפון יציב.':'מצייר')
+    :hand&&!hand.pointing?'העט מורם. אצבע אחת ישרה מציירת.'
     :strokes.length?'אצבע אחת מציירת, שתיים מרימות. סיימתם? להתניע.'
-    :cars.length?'':'הצביעו באצבע אחת על המשטח וציירו.';
+    :cars.length?'':'לא רואה יד. הכניסו את כל כף היד לתמונה והצביעו באצבע אחת.';
   const m=$('msg');
   if(m.textContent!==t)m.textContent=t;
   m.hidden=!t;m.className=error?'bad':'';
