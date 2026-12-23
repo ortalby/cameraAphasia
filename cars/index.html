@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>מכוניות על השיש</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Playpen+Sans+Hebrew:wght@500;800&display=swap">
+<style>
+:root{--stone:#d9d0c3;--ink:#17171a;--yellow:#ffc21a;--cream:#fff8e6}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:var(--stone);color:var(--ink);font:500 17px/1.5 "Playpen Sans Hebrew",system-ui,sans-serif}
+button,input{font:inherit;color:inherit}
+button{min-height:54px;padding:8px 22px;border:3px solid var(--ink);border-radius:18px;background:var(--cream);font-weight:800;cursor:pointer;touch-action:manipulation}
+button.main{background:var(--yellow)}
+button:disabled,button.main:disabled{background:#cfc8bc;color:#6b655c;border-color:#6b655c;cursor:default}
+:focus-visible{outline:4px solid #0a6cff;outline-offset:3px}
+
+#start{min-height:100%;display:flex;flex-direction:column;justify-content:center;gap:18px;max-width:520px;margin:auto;padding:max(24px,env(safe-area-inset-top)) 22px max(24px,env(safe-area-inset-bottom))}
+#start svg{width:100%;max-height:34vh}
+h1{font-size:38px;line-height:1.1;font-weight:800;margin:0}
+#start p,#start ul{margin:0}
+#start ul{padding-inline-start:22px}
+#start label{font-weight:800;display:block}
+#key{width:100%;height:54px;padding:0 14px;margin-top:6px;border:3px solid var(--ink);border-radius:14px;background:#fff;font:16px ui-monospace,monospace}
+#start a{color:#0647a6}
+#startMsg{font-weight:800;color:#a31212}
+#startMsg:empty{display:none}
+
+#stage{position:fixed;inset:0;background:#000}
+#view{position:absolute;inset:0;width:100%;height:100%;display:block}
+#msg{position:absolute;top:max(14px,env(safe-area-inset-top));left:14px;right:14px;margin:auto;width:fit-content;max-width:calc(100% - 28px);padding:8px 18px;border-radius:16px;background:var(--ink);color:var(--cream);text-align:center;overflow-wrap:anywhere}
+#msg.bad{background:#a31212;color:#fff}
+#bar{position:absolute;left:12px;right:12px;bottom:max(16px,env(safe-area-inset-bottom));display:flex;justify-content:center;gap:10px}
+#bar .main{flex:0 1 220px}
+</style>
+</head>
+<body>
+
+<form id="start">
+  <svg viewBox="0 0 400 190" fill="none" stroke="#17171a" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M62 118 60 82 128 78 160 34 238 33 262 76 338 86 342 118"/><path d="M146 78 171 48 199 47 200 78ZM214 47 232 47 246 78 214 78Z"/>
+    <path d="M62 118H86M178 119H232M322 118H342"/>
+    <circle cx="132" cy="130" r="43"/><circle cx="132" cy="130" r="21"/><path d="M132 109V151M111 130H153"/>
+    <circle cx="277" cy="130" r="43"/><circle cx="277" cy="130" r="21"/><path d="M277 109V151M256 130H298"/>
+    <path d="M12 96H42M4 120H34" stroke-width="4"/>
+  </svg>
+  <h1>מכוניות על השיש</h1>
+  <ul>
+    <li>מכוונים את המצלמה האחורית למשטח.</li>
+    <li>אצבע אחת מציירת. שתי אצבעות מרימות את העט.</li>
+    <li>לוחצים "להתניע" והציור מתעורר לחיים.</li>
+  </ul>
+  <div>
+    <label for="key">מפתח Gemini חינמי</label>
+    <input id="key" type="password" dir="ltr" autocomplete="off" spellcheck="false" required>
+  </div>
+  <p>יוצרים מפתח ב־<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>, בלי כרטיס אשראי. הוא נשמר רק בדפדפן הזה. קווי הציור נשלחים לגוגל, תמונת המצלמה נשארת במכשיר.</p>
+  <button class="main" id="go">לפתוח מצלמה</button>
+  <div id="startMsg" role="alert"></div>
+</form>
+
+<div id="stage" hidden>
+  <canvas id="view"></canvas>
+  <div id="msg" role="status"></div>
+  <div id="bar">
+    <button id="undo">ביטול קו</button>
+    <button id="run" class="main">להתניע</button>
+    <button id="clear">ניקוי</button>
+  </div>
+</div>
+<video id="cam" playsinline muted hidden></video>
+
+<script type="module">
+const MODEL='gemini-3.8-flash';
+const VISION='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0';
+const OPENCV='https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.12.0-release.1/dist/opencv.js';
+const HAND='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const INK='#17171a',CREAM='#fff3d2';
+
+const $=id=>document.getElementById(id);
+const video=$('cam'),view=$('view'),ctx=view.getContext('2d');
+const frame=document.createElement('canvas'),fctx=frame.getContext('2d');
+const small=document.createElement('canvas'),sctx=small.getContext('2d',{willReadFrequently:true});
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+
+let cv,hands,pw=0,ph=0;            // pw,ph: working resolution, the unit of every coordinate below
+let strokes=[],cars=[],busy=false,busySince=0,error='';
+
+/* ---------- start ---------- */
+try{$('key').value=localStorage.getItem('gemini-key')||''}catch{}
+
+$('start').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const say=t=>$('startMsg').textContent=t;
+  say('');
+  try{localStorage.setItem('gemini-key',$('key').value.trim())}catch{}
+  if(!navigator.mediaDevices?.getUserMedia||location.protocol==='content:')return say('הדפדפן חוסם כאן את המצלמה. צריך לפתוח את הדף מכתובת https.');
+  $('go').disabled=true;
+  try{
+    $('go').textContent='פותח מצלמה…';
+    video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+    await video.play();
+    $('go').textContent='טוען זיהוי יד ומעקב…';
+    await Promise.all([loadHands(),loadCV()]);
+    $('start').hidden=true;$('stage').hidden=false;
+    navigator.wakeLock?.request('screen').catch(()=>{});
+    requestAnimationFrame(loop);
+  }catch(err){
+    video.srcObject?.getTracks().forEach(t=>t.stop());
+    say(err.name==='NotAllowedError'?'אין הרשאה למצלמה. אפשר לאשר אותה בהגדרות האתר ולנסות שוב.':'לא הצלחתי להתחיל: '+err.message);
+    $('go').disabled=false;$('go').textContent='לפתוח מצלמה';
+  }
+});
+
+async function loadHands(){
+  const {FilesetResolver,HandLandmarker}=await import(VISION+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(VISION+'/wasm');
+  hands=await HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:HAND,delegate:'GPU'},runningMode:'VIDEO',numHands:1});
+}
+function loadCV(){
+  return new Promise((ok,no)=>{
+    const s=document.createElement('script');
+    s.src=OPENCV;s.onerror=()=>no(new Error('טעינת OpenCV נכשלה'));
+    s.onload=()=>{
+      // cv has a then() of its own, so it must never be passed through a promise
+      const ready=m=>{cv=m;ok()};
+      if(window.cv.Mat)ready(window.cv);
+      else window.cv.onRuntimeInitialized=()=>ready(window.cv);
+    };
+    document.head.append(s);
+  });
+}
+
+/* ---------- plane geometry ---------- */
+const I=[1,0,0,0,1,0,0,0,1];
+const map=(h,x,y)=>{const w=h[6]*x+h[7]*y+h[8];return{x:(h[0]*x+h[1]*y+h[2])/w,y:(h[3]*x+h[4]*y+h[5])/w}};
+function inverse(m){
+  const [a,b,c,d,e,f,g,h,i]=m,A=e*i-f*h,B=f*g-d*i,C=d*h-e*g,D=a*A+b*B+c*C;
+  return[A/D,(c*h-b*i)/D,(b*f-c*e)/D,B/D,(a*i-c*g)/D,(c*d-a*f)/D,C/D,(b*g-a*h)/D,(a*e-b*d)/D];
+}
+// local affine of the homography around a point: [dx/dx, dy/dx, dx/dy, dy/dy, x, y]
+function affineAt(h,x,y){
+  const p=map(h,x,y),u=map(h,x+1,y),v=map(h,x,y+1);
+  return[u.x-p.x,u.y-p.y,v.x-p.x,v.y-p.y,p.x,p.y];
+}
+const sane=h=>{
+  if(!h.every(Number.isFinite))return false;
+  const a=affineAt(h,pw/2,ph/2),det=a[0]*a[3]-a[1]*a[2];
+  return det>.01&&det<100;
+};
+
+/* ---------- surface tracking ---------- */
+const track={ok:false,H:I,inv:I,pts:[],prev:null,ref:null,tick:0};
+const hasContent=()=>strokes.length>0||cars.length>0||busy;
+
+function setH(h){track.H=h;track.inv=inverse(h);track.ok=true}
+
+function freeMask(hand){
+  const m=new cv.Mat(ph,pw,cv.CV_8UC1,new cv.Scalar(255));
+  if(hand)for(const c of hand.caps)cv.line(m,new cv.Point(c.a.x,c.a.y),new cv.Point(c.b.x,c.b.y),new cv.Scalar(0),Math.max(1,Math.round(c.r*2.8)));
+  return m;
+}
+function refill(gray,hand){
+  const m=freeMask(hand),out=new cv.Mat();
+  for(const p of track.pts)cv.circle(m,new cv.Point(p.x,p.y),9,new cv.Scalar(0),-1);
+  cv.goodFeaturesToTrack(gray,out,170-track.pts.length,.008,9,m,5);
+  for(let i=0;i<out.rows;i++){
+    const x=out.data32F[i*2],y=out.data32F[i*2+1],r=map(track.inv,x,y);
+    track.pts.push({x,y,rx:r.x,ry:r.y,miss:0});
+  }
+  m.delete();out.delete();
+}
+function describe(gray,hand){
+  const orb=new cv.ORB(700),m=freeMask(hand),k=new cv.KeyPointVector(),d=new cv.Mat(),pts=[];
+  orb.detectAndCompute(gray,m,k,d);
+  for(let i=0;i<k.size();i++)pts.push(k.get(i).pt);
+  k.delete();m.delete();orb.delete();
+  return{pts,d};
+}
+function lock(gray,hand){
+  track.pts=[];setH(I);refill(gray,hand);
+  track.ok=track.pts.length>=20;
+  track.ref?.d.delete();track.ref=null;
+}
+function solve(pairs,tol){
+  const a=cv.matFromArray(pairs.length,1,cv.CV_32FC2,pairs.flatMap(p=>[p[0],p[1]]));
+  const b=cv.matFromArray(pairs.length,1,cv.CV_32FC2,pairs.flatMap(p=>[p[2],p[3]]));
+  const mask=new cv.Mat(),h=cv.findHomography(a,b,cv.RANSAC,tol,mask);
+  const res=h.rows===3?{h:Array.from(h.data64F),inl:Array.from(mask.data)}:null;
+  a.delete();b.delete();mask.delete();h.delete();
+  return res;
+}
+function follow(gray,hand){
+  const n=track.pts.length;
+  if(n<10)return false;
+  const p0=cv.matFromArray(n,1,cv.CV_32FC2,track.pts.flatMap(p=>[p.x,p.y]));
+  const p1=new cv.Mat(),pb=new cv.Mat(),s1=new cv.Mat(),s2=new cv.Mat(),er=new cv.Mat(),win=new cv.Size(21,21);
+  cv.calcOpticalFlowPyrLK(track.prev,gray,p0,p1,s1,er,win,3);
+  cv.calcOpticalFlowPyrLK(gray,track.prev,p1,pb,s2,er,win,3);
+  const kept=[];
+  for(let i=0;i<n;i++){
+    const p=track.pts[i],x=p1.data32F[i*2],y=p1.data32F[i*2+1];
+    if(!s1.data[i]||!s2.data[i]||x<3||y<3||x>pw-3||y>ph-3)continue;
+    if(Math.hypot(pb.data32F[i*2]-p.x,pb.data32F[i*2+1]-p.y)>1||inHand(hand,x,y))continue;
+    p.x=x;p.y=y;kept.push(p);
+  }
+  for(const m of[p0,p1,pb,s1,s2,er])m.delete();
+  track.pts=kept;
+  if(kept.length<10)return false;
+  const r=solve(kept.map(p=>[p.rx,p.ry,p.x,p.y]),2.5);
+  if(!r||!sane(r.h))return false;
+  const good=r.inl.reduce((s,v)=>s+v,0);
+  if(good<10||good<kept.length*.35)return false;
+  setH(r.h);
+  track.pts=kept.filter((p,i)=>(p.miss=r.inl[i]?0:p.miss+1)<4);
+  return true;
+}
+function relocate(gray,hand){
+  if(!track.ref||track.ref.pts.length<15)return false;
+  const now=describe(gray,hand);let done=false;
+  if(now.pts.length>=15){
+    const bf=new cv.BFMatcher(cv.NORM_HAMMING,true),m=new cv.DMatchVector(),pairs=[];
+    bf.match(track.ref.d,now.d,m);
+    for(let i=0;i<m.size();i++){
+      const q=m.get(i);
+      if(q.distance<60)pairs.push([track.ref.pts[q.queryIdx].x,track.ref.pts[q.queryIdx].y,now.pts[q.trainIdx].x,now.pts[q.trainIdx].y]);
+    }
+    bf.delete();m.delete();
+    const r=pairs.length>=15&&solve(pairs,4);
+    if(r&&sane(r.h)&&r.inl.reduce((s,v)=>s+v,0)>=15){setH(r.h);track.pts=[];refill(gray,hand);done=true}
+  }
+  now.d.delete();
+  return done;
+}
+function updateTracking(gray,hand){
+  track.tick++;
+  if(track.prev&&(track.prev.cols!==pw||track.prev.rows!==ph)){track.prev.delete();track.prev=null;track.ok=false}
+  if(track.ok&&track.prev)track.ok=follow(gray,hand);
+  if(!track.ok){
+    if(!hasContent())lock(gray,hand);
+    else if(track.tick%5===0)relocate(gray,hand);
+  }else if(track.pts.length<100&&track.tick%3===0)refill(gray,hand);
+  track.prev?.delete();track.prev=gray.clone();
+}
+
+/* ---------- hand ---------- */
+const BONES=[[1,2,.17],[2,3,.14],[3,4,.12],[5,6,.13],[6,7,.115],[7,8,.1],[9,10,.13],[10,11,.115],[11,12,.1],[13,14,.12],[14,15,.11],[15,16,.1],[17,18,.11],[18,19,.1],[19,20,.09],[0,1,.24],[0,5,.24],[0,9,.27],[0,13,.27],[0,17,.22],[5,9,.17],[9,13,.17],[13,17,.17],[1,5,.17]];
+const pen={down:0,up:0,cur:null,sx:0,sy:0,t:0,vx:0,vy:0};
+
+function readHand(now){
+  const r=hands.detectForVideo(frame,now);
+  if(!r.landmarks.length)return null;
+  const p=r.landmarks[0].map(q=>({x:q.x*pw,y:q.y*ph})),w=r.worldLandmarks[0];
+  const straight=(a,b,c)=>{ // cosine between the knuckle bone and the rest of the finger
+    const u=[w[b].x-w[a].x,w[b].y-w[a].y,w[b].z-w[a].z],v=[w[c].x-w[b].x,w[c].y-w[b].y,w[c].z-w[b].z];
+    return(u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/(Math.hypot(...u)*Math.hypot(...v));
+  };
+  const size=Math.max(Math.hypot(p[0].x-p[9].x,p[0].y-p[9].y),Math.hypot(p[5].x-p[17].x,p[5].y-p[17].y)*1.2);
+  const caps=BONES.map(([a,b,k])=>({a:p[a],b:p[b],r:k*size}));
+  const ex=p[0].x-p[9].x,ey=p[0].y-p[9].y,el=Math.hypot(ex,ey)||1,far=pw+ph;
+  caps.push({a:p[0],b:{x:p[0].x+ex/el*far,y:p[0].y+ey/el*far},r:.36*size}); // forearm, out of the picture
+  return{caps,pointing:straight(5,6,8)>.35&&straight(9,10,12)<.3,
+    tip:{x:p[8].x+(p[8].x-p[7].x)*.25,y:p[8].y+(p[8].y-p[7].y)*.25}};
+}
+function inHand(hand,x,y){
+  return!!hand&&hand.caps.some(({a,b,r})=>{
+    const dx=b.x-a.x,dy=b.y-a.y,t=clamp(((x-a.x)*dx+(y-a.y)*dy)/(dx*dx+dy*dy||1),0,1);
+    return Math.hypot(x-a.x-t*dx,y-a.y-t*dy)<r*1.4;
+  });
+}
+function handPath(hand){
+  const path=new Path2D();
+  for(const{a,b,r}of hand.caps){
+    const t=Math.atan2(b.y-a.y,b.x-a.x);
+    path.moveTo(a.x+r*Math.cos(t+Math.PI/2),a.y+r*Math.sin(t+Math.PI/2));
+    path.arc(a.x,a.y,r,t+Math.PI/2,t+Math.PI*1.5);
+    path.arc(b.x,b.y,r,t-Math.PI/2,t+Math.PI/2);
+    path.closePath();
+  }
+  return path;
+}
+
+/* ---------- pen ---------- */
+function endStroke(){
+  if(pen.cur&&pen.cur.length<3)strokes=strokes.filter(s=>s!==pen.cur);
+  pen.cur=null;pen.down=0;
+}
+function updatePen(hand,gray,now){
+  if(!hand?.pointing||!track.ok||busy){
+    if(++pen.up>=3)endStroke();
+    return;
+  }
+  pen.up=0;
+  if(++pen.down<3)return;
+  if(!pen.cur){
+    if(!hasContent())lock(gray,hand);           // the first line fixes the drawing's own frame of reference
+    if(!track.ok)return;
+    if(!track.ref)track.ref=describe(gray,hand); // kept for finding the surface again after it is lost
+  }
+  const q=map(track.inv,hand.tip.x,hand.tip.y);
+  if(pen.cur){
+    // one-euro filter: steady when slow, no lag when fast
+    const dt=clamp((now-pen.t)/1000,.005,.2),al=c=>1/(1+1/(2*Math.PI*c*dt)),d=al(1);
+    pen.vx+=d*((q.x-pen.sx)/dt-pen.vx);pen.vy+=d*((q.y-pen.sy)/dt-pen.vy);
+    const k=al(1.6+.03*Math.hypot(pen.vx,pen.vy));
+    q.x=pen.sx+k*(q.x-pen.sx);q.y=pen.sy+k*(q.y-pen.sy);
+    if(Math.hypot(q.x-pen.sx,q.y-pen.sy)>pw*.25){endStroke();return}
+  }else{pen.vx=pen.vy=0;pen.cur=[];strokes.push(pen.cur);error=''}
+  pen.sx=q.x;pen.sy=q.y;pen.t=now;
+  const l=pen.cur.at(-1);
+  if(!l||Math.hypot(q.x-l.x,q.y-l.y)>1)pen.cur.push({x:q.x,y:q.y});
+}
+function inkPath(c,pts){
+  c.beginPath();c.moveTo(pts[0].x,pts[0].y);
+  for(let i=1;i<pts.length-1;i++)c.quadraticCurveTo(pts[i].x,pts[i].y,(pts[i].x+pts[i+1].x)/2,(pts[i].y+pts[i+1].y)/2);
+  c.lineTo(pts.at(-1).x,pts.at(-1).y);
+}
+
+/* ---------- sketch to car ---------- */
+const PROMPT=(W,H)=>`The image is a finger-drawn line sketch, ${W}x${H} px, usually of a vehicle seen from the side. Redraw it as a finished, richly detailed cartoon sticker illustration in SVG, ready to be animated.
+
+Coordinates: SVG user units equal image pixels (viewBox 0 0 ${W} ${H}). Keep the position, size, proportions and every distinctive feature of the sketch, so the artwork lands exactly on top of its lines. Clean up wobbly lines and close open shapes. Complete the parts that were only hinted at.
+
+Style: confident near-black outlines (#17171a, about ${Math.round(W/110)} units, round joins), saturated flat colours, a darker tone for shade, a lighter tone for highlights, glass with diagonal reflections, small details such as door lines, handles, lights, bumpers, vents and a graphic on the side. A hint of the roof and hood in three-quarter view is welcome. Any colours visible in the sketch are to be kept.
+
+Output fields:
+- body: SVG elements for everything except the near-side wheels, fully opaque, no background, no ground, no shadow.
+- wheels: one entry for each near-side wheel in the sketch. cx, cy, r give its centre and outer tyre radius in the same coordinates. svg holds the wheel drawn around the origin (0,0) with that radius: tyre with tread, rim, spokes or bolts, hub. It will be rotated about the origin, so keep it round and give it details that show the rotation. Wheels are painted on top of the body. If the drawing has no wheels, return an empty list.
+- facing: "left" or "right", the direction the front points.
+
+Write plain SVG elements with presentation attributes, well-formed XML, each gradient defined inside the same field that uses it. No <svg> wrapper, scripts, <image>, <text>, external references or CSS.`;
+
+const SCHEMA={type:'OBJECT',required:['facing','body','wheels'],properties:{
+  facing:{type:'STRING',enum:['left','right']},body:{type:'STRING'},
+  wheels:{type:'ARRAY',items:{type:'OBJECT',required:['cx','cy','r','svg'],properties:{cx:{type:'NUMBER'},cy:{type:'NUMBER'},r:{type:'NUMBER'},svg:{type:'STRING'}}}}}};
+
+async function askGemini(png,W,H){
+  const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,{
+    method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
+    body:JSON.stringify({contents:[{role:'user',parts:[{inlineData:{mimeType:'image/png',data:png}},{text:PROMPT(W,H)}]}],
+      generationConfig:{responseMimeType:'application/json',responseSchema:SCHEMA}})});
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok){
+    const why=data.error?.message||'שגיאה '+res.status;
+    if(res.status===429)throw new Error('נגמרה המכסה החינמית כרגע. Google: '+why);
+    if(res.status===503)throw new Error('המודל עמוס כרגע, כדאי ללחוץ שוב.');
+    throw new Error('Google: '+why);
+  }
+  const c=data.candidates?.[0],text=(c?.content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||'').join('');
+  if(!text||(c.finishReason&&c.finishReason!=='STOP'))throw new Error('המודל לא החזיר ציור ('+(c?.finishReason||data.promptFeedback?.blockReason||'ריק')+').');
+  return JSON.parse(text);
+}
+async function raster(inner,x,y,w,h,px){
+  const cw=Math.max(1,Math.round(w*px)),ch=Math.max(1,Math.round(h*px));
+  const src=`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${cw}" height="${ch}" viewBox="${x} ${y} ${w} ${h}">${inner}</svg>`;
+  if(new DOMParser().parseFromString(src,'image/svg+xml').querySelector('parsererror'))throw new Error('הציור שהמודל החזיר פגום, כדאי ללחוץ שוב.');
+  const url=URL.createObjectURL(new Blob([src],{type:'image/svg+xml'})),img=new Image();
+  try{img.src=url;await img.decode();const c=document.createElement('canvas');c.width=cw;c.height=ch;c.getContext('2d').drawImage(img,0,0,cw,ch);return c}
+  finally{URL.revokeObjectURL(url)}
+}
+
+$('run').onclick=async()=>{
+  endStroke();
+  if(busy||!strokes.length||!track.ok)return;
+  const lines=strokes,all=lines.flat();
+  // turn the sketch so that it is upright as seen now, wherever the phone started
+  let mx=0,my=0;for(const p of all){mx+=p.x/all.length;my+=p.y/all.length}
+  const a=affineAt(track.H,mx,my),ang=-Math.atan2(a[1],a[0]),co=Math.cos(ang),si=Math.sin(ang);
+  const up=p=>({x:(p.x-mx)*co+(p.y-my)*si,y:-(p.x-mx)*si+(p.y-my)*co});
+  const loc=lines.map(l=>l.map(up)),flat=loc.flat();
+  const x0=Math.min(...flat.map(p=>p.x)),x1=Math.max(...flat.map(p=>p.x)),y0=Math.min(...flat.map(p=>p.y)),y1=Math.max(...flat.map(p=>p.y));
+  const long=Math.max(x1-x0,y1-y0);
+  if(long<pw*.06){error='הציור קטן מדי, כדאי לצייר גדול יותר.';return}
+  const pad=long*.12,k=(long+2*pad)/1000,W=Math.round((x1-x0+2*pad)/k),H=Math.round((y1-y0+2*pad)/k);
+  const c=document.createElement('canvas');c.width=W;c.height=H;
+  const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,W,H);
+  g.scale(1/k,1/k);g.translate(pad-x0,pad-y0);
+  g.strokeStyle='#000';g.lineWidth=k*9;g.lineCap=g.lineJoin='round';
+  for(const l of loc){inkPath(g,l);g.stroke()}
+  busy=true;busySince=performance.now();error='';
+  try{
+    const art=await askGemini(c.toDataURL('image/png').split(',')[1],W,H),px=clamp(k*view.width/pw*1.5,.4,1.4);
+    const body=await raster(art.body,0,0,W,H,px);
+    const wheels=await Promise.all(art.wheels.filter(w=>w.r>0).map(async w=>({cx:w.cx,cy:w.cy,r:w.r,img:await raster(w.svg,-w.r*1.15,-w.r*1.15,w.r*2.3,w.r*2.3,px)})));
+    if(!strokes.length)return; // cleared while waiting
+    // local origin: middle of the car, on the ground line
+    const gx=x0-pad+W*k/2,gy=wheels.length?y0-pad+k*Math.max(...wheels.map(w=>w.cy+w.r)):y1;
+    cars.push({x:mx+gx*co-gy*si,y:my+gx*si+gy*co,ang,k,W,H,ground:(gy-(y0-pad))/k,len:(x1-x0)/k,body,wheels,
+      face:art.facing==='left'?-1:1,dir:art.facing==='left'?-1:1,flip:1,pos:0,v:0,acc:0,roll:0,born:performance.now(),lines,wait:1.1,goal:null,bits:[],emit:0});
+    strokes=[];
+  }catch(err){error=err instanceof TypeError?'אין חיבור ל־Google. '+err.message:err.message}
+  finally{busy=false}
+};
+$('undo').onclick=()=>{if(busy)return;endStroke();strokes.pop()};
+$('clear').onclick=()=>{endStroke();strokes=[];cars=[];error=''};
+
+/* ---------- driving ---------- */
+function pickGoal(c,box){
+  const p=toView(c,c.pos),s=Math.hypot(p[0],p[1]),half=c.len*c.k*s*.55,room=box.x1-box.x0;
+  const lo=box.x0+Math.min(half,room*.35),hi=box.x1-Math.min(half,room*.35);
+  c.goal=c.pos+((c.dir>0?hi:lo)-p[4])/s;
+  if((c.goal-c.pos)*c.dir<c.len*c.k*.15){c.dir*=-1;c.goal=c.pos+((c.dir>0?hi:lo)-p[4])/s}
+}
+function step(c,dt,box){
+  const L=c.len*c.k,want=c.dir*c.face;
+  c.flip+=clamp(want-c.flip,-dt*6,dt*6);
+  c.acc*=Math.exp(-dt*6);
+  if(c.wait>0){c.wait-=dt;if(c.wait<=0)pickGoal(c,box)}
+  else{
+    const left=(c.goal-c.pos)*c.dir,a=L*1.5,target=left>0?Math.min(L*1.25,Math.sqrt(2*a*left)):0,old=c.v;
+    c.v+=clamp(target-c.v,-a*2*dt,a*dt);
+    c.acc+=((c.v-old)/dt/a-c.acc)*Math.min(1,dt*10);
+    c.pos+=c.v*c.dir*dt;c.roll+=c.v*dt;
+    if(left<L*.01){c.v=0;c.dir*=-1;c.wait=.55}
+  }
+  c.emit-=dt;
+  if(c.v>L*.45&&c.emit<=0&&c.wheels.length){
+    c.emit=.07;
+    const back=c.pos-c.dir*L*.5;
+    c.bits.push({x:back,y:-L*(.02+Math.random()*.03),r:L*(.012+Math.random()*.016),vx:-c.dir*L*.12,vy:-L*.09,t:0,life:.5});
+    if(Math.random()<.35)c.bits.push({x:back-c.dir*L*.06,y:-L*(.2+Math.random()*.28),len:L*(.1+Math.random()*.12),vx:0,vy:0,t:0,life:.28});
+  }
+  for(const b of c.bits){b.t+=dt;b.x+=b.vx*dt;b.y+=b.vy*dt}
+  c.bits=c.bits.filter(b=>b.t<b.life);
+}
+// screen affine of the car's own axes at a distance along its road
+function toView(c,pos){
+  const co=Math.cos(c.ang),si=Math.sin(c.ang),a=affineAt(track.H,c.x+pos*co,c.y+pos*si);
+  return[a[0]*co+a[2]*si,a[1]*co+a[3]*si,-a[0]*si+a[2]*co,-a[1]*si+a[3]*co,a[4],a[5]];
+}
+function drawCar(c,now){
+  const L=c.len*c.k,age=(now-c.born)/1000,show=clamp(age/.6,0,1),moving=c.v/(L*1.25);
+  if(show<1){ctx.globalAlpha=1-show;drawInk(c.lines);ctx.globalAlpha=1}
+  const road=toView(c,0);
+  ctx.save();ctx.transform(...road);
+  ctx.strokeStyle=INK;ctx.fillStyle=CREAM;ctx.lineCap='round';
+  for(const b of c.bits){
+    const f=1-b.t/b.life;ctx.lineWidth=L*.006;
+    if(b.r){ctx.beginPath();ctx.arc(b.x,b.y,b.r*(1.3-f*.4),0,7);ctx.globalAlpha=f;ctx.fill();ctx.stroke()}
+    else{ctx.globalAlpha=f;ctx.beginPath();ctx.moveTo(b.x,b.y);ctx.lineTo(b.x-c.dir*b.len,b.y);ctx.lineWidth=L*.016;ctx.stroke();ctx.strokeStyle=CREAM;ctx.lineWidth=L*.007;ctx.stroke();ctx.strokeStyle=INK}
+  }
+  ctx.restore();
+  ctx.save();ctx.globalAlpha=show;ctx.transform(...toView(c,c.pos));
+  const g=ctx.createRadialGradient(0,0,0,0,0,L*.55);
+  g.addColorStop(0,'rgba(20,14,8,.5)');g.addColorStop(.65,'rgba(20,14,8,.28)');g.addColorStop(1,'rgba(20,14,8,0)');
+  ctx.save();ctx.scale(1,.13);ctx.fillStyle=g;ctx.beginPath();ctx.arc(0,0,L*.55,0,7);ctx.fill();ctx.restore();
+  const pop=1+Math.sin(Math.min(1,age/.5)*Math.PI)*.06,k=c.k*pop;
+  ctx.scale(k*(Math.abs(c.flip)<.04?.04:c.flip),k);
+  ctx.translate(-c.W/2,-c.ground);
+  const idle=c.wait>0?Math.sin(now/28)*c.H*.003:0;
+  const bob=c.wheels.length?Math.sin(c.roll/L*22)*c.H*.008*moving+idle:-Math.abs(Math.sin(c.roll/L*9))*c.H*.12*moving;
+  ctx.save();
+  ctx.translate(c.W/2,c.ground*.8+bob);ctx.rotate(-c.face*c.acc*.05);ctx.translate(-c.W/2,-c.ground*.8);
+  ctx.drawImage(c.body,0,0,c.W,c.H);ctx.restore();
+  for(const w of c.wheels){
+    ctx.save();ctx.translate(w.cx,w.cy);ctx.rotate(c.face*c.roll/(w.r*c.k));
+    ctx.drawImage(w.img,-w.r*1.15,-w.r*1.15,w.r*2.3,w.r*2.3);ctx.restore();
+  }
+  ctx.restore();
+}
+function drawInk(lines){
+  ctx.save();ctx.strokeStyle=INK;ctx.lineCap=ctx.lineJoin='round';ctx.globalCompositeOperation='multiply';
+  for(const l of lines){
+    if(l.length<2)continue;
+    const a=affineAt(track.H,l[0].x,l[0].y);
+    ctx.lineWidth=pw*.0085*Math.sqrt(Math.abs(a[0]*a[3]-a[1]*a[2]));
+    inkPath(ctx,l.map(p=>map(track.H,p.x,p.y)));ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* ---------- main loop ---------- */
+let lastVideo=-1,lastTime=0;
+function loop(now){
+  requestAnimationFrame(loop);
+  if(video.readyState<2||video.currentTime===lastVideo)return;
+  lastVideo=video.currentTime;
+  const dt=clamp((now-lastTime)/1000,.001,.1);lastTime=now;
+
+  const vw=video.videoWidth,vh=video.videoHeight,s=480/Math.max(vw,vh);
+  if(frame.width!==vw||frame.height!==vh){
+    frame.width=vw;frame.height=vh;pw=small.width=Math.round(vw*s);ph=small.height=Math.round(vh*s);
+  }
+  fctx.drawImage(video,0,0);sctx.drawImage(frame,0,0,pw,ph);
+  const rgba=cv.matFromImageData(sctx.getImageData(0,0,pw,ph)),gray=new cv.Mat();
+  cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);rgba.delete();
+  const hand=readHand(now);
+  updateTracking(gray,hand);updatePen(hand,gray,now);gray.delete();
+
+  const dpr=Math.min(devicePixelRatio||1,2),cw=Math.round(view.clientWidth*dpr),ch=Math.round(view.clientHeight*dpr);
+  if(view.width!==cw||view.height!==ch){view.width=cw;view.height=ch}
+  const sc=Math.max(cw/pw,ch/ph),ox=(cw-pw*sc)/2,oy=(ch-ph*sc)/2;
+  ctx.setTransform(sc,0,0,sc,ox,oy);
+  ctx.drawImage(frame,0,0,pw,ph);
+  if(track.ok){
+    const box={x0:-ox/sc,x1:(cw-ox)/sc};
+    for(const c of cars){step(c,dt,box);drawCar(c,now)}
+    ctx.globalAlpha=busy?.6+.4*Math.sin(now/160):1;drawInk(strokes);ctx.globalAlpha=1;
+    if(hand&&hasContent()){ctx.save();ctx.clip(handPath(hand));ctx.drawImage(frame,0,0,pw,ph);ctx.restore()}
+    if(pen.cur&&hand){
+      const g=ctx.createRadialGradient(hand.tip.x,hand.tip.y,0,hand.tip.x,hand.tip.y,pw*.02);
+      g.addColorStop(0,'#fff6c8');g.addColorStop(.35,'#ffb020');g.addColorStop(1,'rgba(255,140,0,0)');
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(hand.tip.x,hand.tip.y,pw*.02,0,7);ctx.fill();
+    }
+  }
+  status(now);
+}
+function status(now){
+  const t=error?error
+    :!track.ok?(hasContent()?'איבדתי את המשטח. החזירו את המצלמה למקום הציור.':'כוונו למשטח עם קצת טקסטורה ואור.')
+    :busy?`צובע את הציור… ${Math.floor((now-busySince)/1000)} שנ׳`
+    :pen.cur?'מצייר'
+    :strokes.length?'אצבע אחת מציירת, שתיים מרימות. סיימתם? להתניע.'
+    :cars.length?'':'הצביעו באצבע אחת על המשטח וציירו.';
+  const m=$('msg');
+  if(m.textContent!==t)m.textContent=t;
+  m.hidden=!t;m.className=error?'bad':'';
+  $('run').disabled=busy||!strokes.length||!track.ok;
+  $('undo').disabled=busy||!strokes.length;
+  $('clear').disabled=!strokes.length&&!cars.length;
+}
+</script>
+</body>
+</html>
